@@ -1,0 +1,9 @@
+{
+  "profiles": {
+    "SDR#": {
+      "commandName": "Executable",
+      "executablePath": "$(ProjectDir)..\\sdrsharp-x64-next\\SDRSharp.exe",
+      "workingDirectory": "$(ProjectDir)..\\sdrsharp-x64-next"
+    }
+  }
+}

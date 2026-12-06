@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+	<TargetFramework>net10.0-windows</TargetFramework>
+	<OutputType>Library</OutputType>
+	<UseWindowsForms>true</UseWindowsForms>
+	<Platforms>AnyCPU</Platforms>
+	<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+	<GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+	<AssemblyName>SDRSharp.APRS</AssemblyName>
+	<RootNamespace>SDRSharp.APRS</RootNamespace>
+	<DefaultItemExcludes>$(DefaultItemExcludes);sdrsharp\**;lib\**;tools\**;docs\**</DefaultItemExcludes>
+	<SDRSharpDir>$(MSBuildProjectDirectory)\..\sdrsharp-x64-next\</SDRSharpDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+	<Reference Include="SDRSharp.Common">
+	  <HintPath>..\lib\ref\SDRSharp.Common.dll</HintPath>
+	  <Private>false</Private>
+	</Reference>
+	<Reference Include="SDRSharp.Radio">
+	  <HintPath>..\lib\ref\SDRSharp.Radio.dll</HintPath>
+	  <Private>false</Private>
+	</Reference>
+	<Reference Include="SDRSharp.PluginsCom">
+	  <HintPath>..\lib\ref\SDRSharp.PluginsCom.dll</HintPath>
+	  <Private>false</Private>
+	</Reference>
+	<Reference Include="SDRSharp.PanView">
+	  <HintPath>..\lib\SDRSharp.PanView.dll</HintPath>
+	  <Private>false</Private>
+	</Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+	<Compile Update="ProcessorPanel.cs">
+	  <SubType>UserControl</SubType>
+	</Compile>
+	<EmbeddedResource Include="tocalls.yaml" />
+  </ItemGroup>
+
+  <Target Name="DeployToSDRSharp" AfterTargets="Build">
+	<Error Condition="!Exists('$(SDRSharpDir)SDRSharp.exe')" Text="SDR# executable not found: $(SDRSharpDir)SDRSharp.exe" />
+	<ItemGroup>
+	  <_PluginFiles Include="$(OutDir)**\*" />
+	</ItemGroup>
+	<Copy SourceFiles="@(_PluginFiles)" DestinationFolder="$(SDRSharpDir)Plugins\$(AssemblyName)\%(RecursiveDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>
