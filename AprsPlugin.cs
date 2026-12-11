@@ -102,9 +102,10 @@ namespace SDRSharp.APRS
             while (_processor.TryReadPacket(_packetBuffer, out packetLength))
             {
                 var packet = AprsFrameFormatter.Format(_packetBuffer, packetLength);
+                var interpretationPacket = AprsFrameFormatter.Format(_packetBuffer, packetLength, true);
                 _decodedText.Append(packet);
                 _decodedText.AppendLine();
-                _interpretedText.Append(AprsInterpreter.Interpret(packet));
+                _interpretedText.Append(AprsInterpreter.Interpret(interpretationPacket));
                 _interpretedText.AppendLine();
                 _interpretedText.AppendLine();
                 textChanged = true;

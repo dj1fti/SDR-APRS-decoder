@@ -403,6 +403,11 @@ namespace SDRSharp.APRS
 
         public static string Format(byte[] frame, int frameLength)
         {
+            return Format(frame, frameLength, false);
+        }
+
+        public static string Format(byte[] frame, int frameLength, bool preserveMicEEncoding)
+        {
             var frameEnd = frameLength - 2;
             var position = 0;
             var addressCount = 0;
@@ -463,6 +468,7 @@ namespace SDRSharp.APRS
             }
 
             var payloadPosition = position + 2;
+            var isMicE = preserveMicEEncoding && payloadPosition < frameEnd && (frame[payloadPosition] == '\'' || frame[payloadPosition] == '`');
             var packet = new StringBuilder();
             packet.Append(sourceText);
             packet.Append('>');
@@ -476,7 +482,14 @@ namespace SDRSharp.APRS
             for (var i = payloadPosition; i < frameEnd; i++)
             {
                 var value = frame[i];
-                packet.Append(value >= 32 && value <= 126 ? (char)value : '.');
+                if (isMicE && i > payloadPosition && i <= payloadPosition + 6)
+                {
+                    packet.Append((char)value);
+                }
+                else
+                {
+                    packet.Append(value >= 32 && value <= 126 ? (char)value : '.');
+                }
             }
 
             return packet.ToString();
