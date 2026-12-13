@@ -10,47 +10,61 @@ namespace SDRSharp.APRS
     {
         private static readonly List<ToCallEntry> ToCallEntries = LoadToCallEntries();
         private static readonly List<MicEDeviceEntry> MicEDeviceEntries = LoadMicEDeviceEntries();
+        private static readonly Dictionary<string, string> SymbolOverlayEntries = LoadSymbolOverlayEntries();
+        private static readonly Dictionary<string, TelemetryMetadata> TelemetryMetadataByStation = new Dictionary<string, TelemetryMetadata>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object TelemetryMetadataLock = new object();
 
         public static string Interpret(string packet)
+        {
+            return Interpret(packet, 0);
+        }
+
+        private static string Interpret(string packet, int encapsulationDepth)
         {
             var separator = packet.IndexOf(':');
             if (separator < 0)
             {
-                return packet + "\r\nSource Address: Unknown\r\nDestination Address: Unknown\r\nInformation: Unrecognized packet format.";
+                return packet + "\r\nAX.25 Source Address: Unknown\r\nAX.25 Destination Address: Unknown\r\nInformation: Unrecognized packet format.";
             }
 
             var header = packet.Substring(0, separator);
             var information = packet.Substring(separator + 1);
             var sourceEnd = header.IndexOf('>');
-            var source = sourceEnd > 0 ? TranslateAddress(header.Substring(0, sourceEnd)) : "Unknown";
+            var sourceCallsign = sourceEnd > 0 ? header.Substring(0, sourceEnd) : "Unknown";
+            var source = sourceEnd > 0 ? TranslateAddress(sourceCallsign) : "Unknown";
             var destinationAndPath = sourceEnd >= 0 ? header.Substring(sourceEnd + 1) : "Unknown";
             var pathStart = destinationAndPath.IndexOf(',');
             var destinationAddress = pathStart >= 0 ? destinationAndPath.Substring(0, pathStart) : destinationAndPath;
             var isMicE = information.Length > 0 && (information[0] == '\'' || information[0] == '`');
-            var destination = isMicE ? destinationAddress : TranslateDestination(destinationAddress);
+            var destinationInterpretation = DescribeDestinationAddress(destinationAddress, isMicE);
             var path = pathStart >= 0 ? destinationAndPath.Substring(pathStart + 1) : "";
+            UpdateTelemetryMetadata(information);
 
             var result = new StringBuilder();
             result.AppendLine(SanitizePacket(packet));
-            result.Append("Source Address: ");
+            result.Append("AX.25 Source Address: ");
             result.AppendLine(source);
-            if (!isMicE)
+            if (destinationInterpretation.Length > 0)
             {
-                result.Append("Destination Address: ");
-                result.AppendLine(destination);
+                result.Append("AX.25 Destination Address: ");
+                result.AppendLine(destinationInterpretation);
             }
             if (path.Length > 0)
             {
-                result.Append("Path: ");
+                result.Append("AX.25 Digipeater Addresses: ");
                 result.AppendLine(path);
             }
             if (isMicE)
             {
                 AppendMicEFields(result, destinationAddress, information);
             }
+            else if (information.Length > 0 && information[0] == '}')
+            {
+                AppendThirdPartyFields(result, information, encapsulationDepth);
+            }
             else
             {
-                AppendInformationFields(result, information);
+                AppendInformationFields(result, information, sourceCallsign);
             }
             return result.ToString().TrimEnd('\r', '\n');
         }
@@ -67,7 +81,7 @@ namespace SDRSharp.APRS
 
         private static void AppendMicEFields(StringBuilder result, string destination, string information)
         {
-            result.AppendLine("Packet Type: Mic-E Position Report");
+            result.AppendLine("APRS Data Type Identifier: Mic-E Position Report");
             var ssidSeparator = destination.IndexOf('-');
             if (ssidSeparator >= 0)
             {
@@ -180,7 +194,7 @@ namespace SDRSharp.APRS
             result.Append("Longitude: ");
             result.AppendLine(FormatAprsCoordinate(longitudeDegrees, longitudeMinutes + longitudeHundredths / 100.0, west ? 'W' : 'E', false));
             result.Append("Symbol: ");
-            result.AppendLine(DescribeSymbol(information.Length > 8 && IsMicESymbolTable(information[8]) ? information[8] : '/', information[7]));
+            result.AppendLine(DescribeMicESymbol(information[7], information.Length > 8 && IsMicESymbolTable(information[8]) ? information[8] : '/'));
             result.Append("Status: ");
             result.AppendLine(DescribeMicEStatus(standardStatus, customStatus));
 
@@ -223,18 +237,24 @@ namespace SDRSharp.APRS
                 deviceType = information[commentOffset++];
             }
             var comment = information.Substring(commentOffset);
-            var device = IdentifyMicEDevice(information[0], deviceType, ref comment);
-            result.Append("Mic-E Device: ");
-            result.AppendLine(device);
-
+            var altitudeMeters = 0;
+            var hasAltitude = false;
             var altitudeOffset = comment.Length >= 5 && comment[0] == '`' && IsMicEAltitude(comment, 1) ? 1 : 0;
             if (IsMicEAltitude(comment, altitudeOffset))
             {
-                var altitudeMeters = (comment[altitudeOffset] - 33) * 91 * 91 + (comment[altitudeOffset + 1] - 33) * 91 + comment[altitudeOffset + 2] - 33 - 10000;
+                altitudeMeters = (comment[altitudeOffset] - 33) * 91 * 91 + (comment[altitudeOffset + 1] - 33) * 91 + comment[altitudeOffset + 2] - 33 - 10000;
+                comment = comment.Substring(altitudeOffset + 4);
+                hasAltitude = true;
+            }
+
+            var device = IdentifyMicEDevice(information[0], deviceType, ref comment);
+            result.Append("Mic-E Device: ");
+            result.AppendLine(device);
+            if (hasAltitude)
+            {
                 var altitudeFeet = (int)Math.Round(altitudeMeters * 3.28084, MidpointRounding.AwayFromZero);
                 result.Append("Altitude: ");
                 result.AppendLine(altitudeFeet.ToString(CultureInfo.InvariantCulture) + " ft (" + altitudeMeters.ToString(CultureInfo.InvariantCulture) + " m)");
-                comment = comment.Substring(altitudeOffset + 4);
             }
             AppendCommentFields(result, comment, information[7]);
         }
@@ -284,13 +304,20 @@ namespace SDRSharp.APRS
         {
             MicEDeviceEntry bestMatch = null;
             var bestSpecificity = -1;
+            var bestSuffixStart = -1;
             foreach (var entry in MicEDeviceEntries)
             {
                 if (entry.Prefix.Length > 0 && entry.Prefix[0] != deviceType)
                 {
                     continue;
                 }
-                if (entry.Suffix.Length > 0 && !comment.EndsWith(entry.Suffix, StringComparison.Ordinal))
+                if (entry.Prefix.Length == 0 && dataType != '`')
+                {
+                    continue;
+                }
+
+                var suffixStart = entry.Suffix.Length > 0 ? FindMicEDeviceSuffix(comment, entry.Suffix) : -1;
+                if (entry.Suffix.Length > 0 && suffixStart < 0)
                 {
                     continue;
                 }
@@ -300,6 +327,7 @@ namespace SDRSharp.APRS
                 {
                     bestMatch = entry;
                     bestSpecificity = specificity;
+                    bestSuffixStart = suffixStart;
                 }
             }
 
@@ -307,7 +335,7 @@ namespace SDRSharp.APRS
             {
                 if (bestMatch.Suffix.Length > 0)
                 {
-                    comment = comment.Substring(0, comment.Length - bestMatch.Suffix.Length);
+                    comment = comment.Substring(0, bestSuffixStart) + comment.Substring(bestSuffixStart + bestMatch.Suffix.Length);
                 }
                 return FormatMicEDeviceName(bestMatch.Model, bestMatch.Vendor);
             }
@@ -315,6 +343,21 @@ namespace SDRSharp.APRS
             if (deviceType == '>') return "Kenwood TH-D7";
             if (deviceType == ']') return "Kenwood TM-D700";
             return "Unknown";
+        }
+
+        private static int FindMicEDeviceSuffix(string comment, string suffix)
+        {
+            var contentEnd = comment.Length;
+            while (contentEnd > 0 && (comment[contentEnd - 1] == '.' || comment[contentEnd - 1] == ',' || comment[contentEnd - 1] == '!' || comment[contentEnd - 1] == '?'))
+            {
+                contentEnd--;
+            }
+
+            if (contentEnd < suffix.Length || !comment.Substring(0, contentEnd).EndsWith(suffix, StringComparison.Ordinal))
+            {
+                return -1;
+            }
+            return contentEnd - suffix.Length;
         }
 
         private static string FormatMicEDeviceName(string model, string vendor)
@@ -356,6 +399,22 @@ namespace SDRSharp.APRS
             }
 
             return address.Substring(0, ssidSeparator) + " (" + meaning + ")";
+        }
+
+        private static string DescribeDestinationAddress(string address, bool isMicE)
+        {
+            if (isMicE)
+            {
+                return "";
+            }
+
+            var translated = TranslateDestination(address);
+            if (!string.Equals(translated, address, StringComparison.OrdinalIgnoreCase))
+            {
+                return translated;
+            }
+
+            return "";
         }
 
         private static string TranslateDestination(string address)
@@ -572,6 +631,35 @@ namespace SDRSharp.APRS
             return value.Replace("\\\"", "\"").Replace("\\\\", "\\");
         }
 
+        private sealed class TelemetryMetadata
+        {
+            public TelemetryMetadata()
+            {
+                Names = new string[13];
+                Units = new string[13];
+                Equations = new double[5][];
+                BitSense = new bool[8];
+                for (var i = 0; i < 5; i++)
+                {
+                    Names[i] = "A" + (i + 1).ToString(CultureInfo.InvariantCulture);
+                    Units[i] = "";
+                    Equations[i] = new[] { 0.0, 1.0, 0.0 };
+                }
+                for (var i = 0; i < 8; i++)
+                {
+                    Names[i + 5] = "D" + (i + 1).ToString(CultureInfo.InvariantCulture);
+                    Units[i + 5] = "";
+                    BitSense[i] = true;
+                }
+            }
+
+            public string[] Names { get; private set; }
+            public string[] Units { get; private set; }
+            public double[][] Equations { get; private set; }
+            public bool[] BitSense { get; private set; }
+            public string Project { get; set; } = "";
+        }
+
         private sealed class MicEDeviceEntry
         {
             public string Prefix { get; set; } = "";
@@ -587,7 +675,30 @@ namespace SDRSharp.APRS
             public string Vendor { get; set; }
         }
 
-        private static void AppendInformationFields(StringBuilder result, string information)
+        private static void AppendThirdPartyFields(StringBuilder result, string information, int encapsulationDepth)
+        {
+            result.AppendLine("APRS Data Type Identifier: Third-party Traffic");
+            if (encapsulationDepth >= 4)
+            {
+                result.AppendLine("Third-party Packet: Maximum encapsulation depth reached.");
+                return;
+            }
+
+            var innerPacket = information.Substring(1);
+            var separator = innerPacket.IndexOf(':');
+            var sourceEnd = innerPacket.IndexOf('>');
+            if (separator <= 0 || sourceEnd <= 0 || sourceEnd >= separator)
+            {
+                result.Append("Third-party Packet Data: ");
+                result.Append(innerPacket);
+                return;
+            }
+
+            result.AppendLine("Decapsulated Third-party Packet:");
+            result.AppendLine(Interpret(innerPacket, encapsulationDepth + 1));
+        }
+
+        private static void AppendInformationFields(StringBuilder result, string information, string sourceCallsign)
         {
             if (information.Length == 0)
             {
@@ -599,13 +710,13 @@ namespace SDRSharp.APRS
             {
                 case '!':
                 case '=':
-                    result.AppendLine("Packet Type: Position Report");
+                    result.AppendLine("APRS Data Type Identifier: Position Report");
                     AppendPositionFields(result, information, 1);
                     break;
 
                 case '/':
                 case '@':
-                    result.AppendLine("Packet Type: Timestamped Position Report");
+                    result.AppendLine("APRS Data Type Identifier: Timestamped Position Report");
                     if (information.Length >= 8)
                     {
                         result.Append("Timestamp: ");
@@ -625,13 +736,13 @@ namespace SDRSharp.APRS
                     break;
 
                 case '>':
-                    result.AppendLine("Packet Type: Station Status");
+                    result.AppendLine("APRS Data Type Identifier: Station Status");
                     result.Append("Status: ");
                     result.Append(information.Substring(1));
                     break;
 
                 case '_':
-                    result.AppendLine("Packet Type: Weather Report");
+                    result.AppendLine("APRS Data Type Identifier: Weather Report");
                     AppendPositionlessWeatherFields(result, information.Substring(1));
                     break;
 
@@ -640,40 +751,398 @@ namespace SDRSharp.APRS
                     break;
 
                 case ')':
-                    result.AppendLine("Packet Type: Item Report");
+                    result.AppendLine("APRS Data Type Identifier: Item Report");
                     result.Append("Item Data: ");
                     result.Append(information.Substring(1));
                     break;
 
                 case '?':
-                    result.AppendLine("Packet Type: Station Query");
+                    result.AppendLine("APRS Data Type Identifier: Station Query");
                     result.Append("Query: ");
                     result.Append(information.Substring(1));
                     break;
 
+                case '<':
+                    result.AppendLine("APRS Data Type Identifier: Station Capabilities");
+                    AppendStationCapabilities(result, information.Substring(1));
+                    break;
+
                 case '$':
-                    result.AppendLine("Packet Type: NMEA Position Report");
+                    result.AppendLine("APRS Data Type Identifier: NMEA Position Report");
                     result.Append("NMEA Data: ");
                     result.Append(information);
                     break;
 
                 case 'T':
-                    result.AppendLine("Packet Type: Telemetry");
-                    result.Append("Telemetry Data: ");
-                    result.Append(information.Substring(1));
+                    result.AppendLine("APRS Data Type Identifier: Telemetry");
+                    if (information.StartsWith("T#", StringComparison.Ordinal))
+                    {
+                        AppendTelemetryFields(result, sourceCallsign, information.Substring(2), false);
+                    }
+                    else
+                    {
+                        result.Append("Telemetry Data: ");
+                        result.Append(information.Substring(1));
+                    }
+                    break;
+
+                case '|':
+                    result.AppendLine("APRS Data Type Identifier: Base-91 Telemetry");
+                    AppendTelemetryFields(result, sourceCallsign, information.Substring(1), true);
                     break;
 
                 default:
-                    result.AppendLine("Packet Type: APRS Text");
+                    result.AppendLine("APRS Data Type Identifier: APRS Text");
                     result.Append("Information: ");
                     result.Append(information);
                     break;
             }
         }
 
+        private static void AppendStationCapabilities(StringBuilder result, string capabilities)
+        {
+            var otherCapabilities = new List<string>();
+            foreach (var capability in capabilities.Split(','))
+            {
+                var item = capability.Trim();
+                if (item.Length == 0)
+                {
+                    continue;
+                }
+
+                if (string.Equals(item, "IGATE", StringComparison.OrdinalIgnoreCase))
+                {
+                    result.AppendLine("Station Type: Internet Gateway (IGate)");
+                    continue;
+                }
+
+                var separator = item.IndexOf('=');
+                if (separator > 0)
+                {
+                    var name = item.Substring(0, separator).Trim();
+                    var value = item.Substring(separator + 1).Trim();
+                    long count;
+                    if (long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out count))
+                    {
+                        if (string.Equals(name, "MSG_CNT", StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.AppendLine("Messages Transmitted: " + count.ToString(CultureInfo.InvariantCulture));
+                            continue;
+                        }
+                        if (string.Equals(name, "LOC_CNT", StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.AppendLine("Local Stations: " + count.ToString(CultureInfo.InvariantCulture));
+                            continue;
+                        }
+                    }
+                }
+
+                otherCapabilities.Add(item);
+            }
+
+            if (otherCapabilities.Count > 0)
+            {
+                result.Append("Other Station Capabilities: ");
+                result.Append(string.Join(", ", otherCapabilities));
+            }
+        }
+
+        private static void UpdateTelemetryMetadata(string information)
+        {
+            if (information.Length < 12 || information[0] != ':' || information[10] != ':')
+            {
+                return;
+            }
+
+            var station = information.Substring(1, 9).Trim();
+            var message = information.Substring(11);
+            if (station.Length == 0)
+            {
+                return;
+            }
+
+            lock (TelemetryMetadataLock)
+            {
+                TelemetryMetadata metadata;
+                if (!TelemetryMetadataByStation.TryGetValue(station, out metadata))
+                {
+                    metadata = new TelemetryMetadata();
+                    TelemetryMetadataByStation.Add(station, metadata);
+                }
+
+                if (message.StartsWith("PARM.", StringComparison.Ordinal))
+                {
+                    UpdateTelemetryLabels(metadata.Names, message.Substring(5), true);
+                }
+                else if (message.StartsWith("UNIT.", StringComparison.Ordinal))
+                {
+                    UpdateTelemetryLabels(metadata.Units, message.Substring(5), false);
+                }
+                else if (message.StartsWith("EQNS.", StringComparison.Ordinal))
+                {
+                    var values = message.Substring(5).Split(',');
+                    for (var channel = 0; channel < 5 && (channel * 3) + 2 < values.Length; channel++)
+                    {
+                        double a;
+                        double b;
+                        double c;
+                        if (double.TryParse(values[channel * 3], NumberStyles.Float, CultureInfo.InvariantCulture, out a) &&
+                            double.TryParse(values[channel * 3 + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out b) &&
+                            double.TryParse(values[channel * 3 + 2], NumberStyles.Float, CultureInfo.InvariantCulture, out c) &&
+                            !double.IsNaN(a) && !double.IsInfinity(a) && !double.IsNaN(b) && !double.IsInfinity(b) &&
+                            !double.IsNaN(c) && !double.IsInfinity(c))
+                        {
+                            metadata.Equations[channel][0] = a;
+                            metadata.Equations[channel][1] = b;
+                            metadata.Equations[channel][2] = c;
+                        }
+                    }
+                }
+                else if (message.StartsWith("BITS.", StringComparison.Ordinal))
+                {
+                    var bits = message.Substring(5);
+                    if (bits.Length >= 8)
+                    {
+                        var validSense = true;
+                        for (var i = 0; i < 8; i++)
+                        {
+                            if (bits[i] != '0' && bits[i] != '1')
+                            {
+                                validSense = false;
+                                break;
+                            }
+                        }
+                        if (validSense)
+                        {
+                            for (var i = 0; i < 8; i++)
+                            {
+                                metadata.BitSense[i] = bits[i] == '1';
+                            }
+                            var projectStart = 8;
+                            if (bits.Length > projectStart && bits[projectStart] == ',')
+                            {
+                                projectStart++;
+                            }
+                            metadata.Project = bits.Substring(projectStart);
+                        }
+                    }
+                }
+            }
+        }
+
+        private static void UpdateTelemetryLabels(string[] labels, string values, bool ignoreHyphen)
+        {
+            var entries = values.Split(',');
+            for (var i = 0; i < entries.Length && i < labels.Length; i++)
+            {
+                var label = entries[i].Trim();
+                if (label.Length > 0 && (!ignoreHyphen || label != "-"))
+                {
+                    labels[i] = label;
+                }
+            }
+        }
+
+        private static void AppendTelemetryFields(StringBuilder result, string sourceCallsign, string data, bool base91)
+        {
+            TelemetryMetadata metadata;
+            lock (TelemetryMetadataLock)
+            {
+                if (!TelemetryMetadataByStation.TryGetValue(sourceCallsign, out metadata))
+                {
+                    metadata = new TelemetryMetadata();
+                }
+            }
+
+            string sequence;
+            var analogValues = new double?[5];
+            var digitalValues = new int?[8];
+            var comments = "";
+            var invalid = false;
+            var availableAnalogChannels = 0;
+            var standardFieldCount = 0;
+
+            if (base91)
+            {
+                var delimiter = data.IndexOf('|');
+                var encoded = delimiter >= 0 ? data.Substring(0, delimiter) : data;
+                comments = delimiter >= 0 ? data.Substring(delimiter + 1) : "";
+                if (encoded.Length < 4 || encoded.Length > 14 || (encoded.Length & 1) != 0)
+                {
+                    result.Append("Telemetry Data: ");
+                    result.Append(data);
+                    return;
+                }
+
+                var pairs = encoded.Length / 2;
+                var decoded = new int[pairs];
+                for (var i = 0; i < pairs; i++)
+                {
+                    var high = encoded[i * 2] - '!';
+                    var low = encoded[i * 2 + 1] - '!';
+                    if (high < 0 || high > 90 || low < 0 || low > 90)
+                    {
+                        invalid = true;
+                        break;
+                    }
+                    decoded[i] = high * 91 + low;
+                }
+                if (invalid)
+                {
+                    result.Append("Telemetry Data: ");
+                    result.Append(data);
+                    return;
+                }
+
+                sequence = decoded[0].ToString(CultureInfo.InvariantCulture);
+                availableAnalogChannels = Math.Min(5, pairs - 1);
+                for (var i = 1; i < pairs && i <= 5; i++)
+                {
+                    analogValues[i - 1] = decoded[i];
+                }
+                if (pairs == 7)
+                {
+                    for (var i = 0; i < 8; i++)
+                    {
+                        digitalValues[i] = (decoded[6] >> i) & 1;
+                    }
+                }
+            }
+            else
+            {
+                var fields = data.Split(',');
+                standardFieldCount = fields.Length;
+                if (fields.Length == 0)
+                {
+                    result.Append("Telemetry Data: ");
+                    result.Append(data);
+                    return;
+                }
+                sequence = fields[0].Trim();
+                int sequenceNumber;
+                if (!int.TryParse(sequence, NumberStyles.Integer, CultureInfo.InvariantCulture, out sequenceNumber))
+                {
+                    result.Append("Telemetry Data: ");
+                    result.Append(data);
+                    return;
+                }
+
+                for (var i = 0; i < 5 && i + 1 < fields.Length; i++)
+                {
+                    var valueText = fields[i + 1].Trim();
+                    double value;
+                    if (valueText.Length > 0)
+                    {
+                        if (double.TryParse(valueText, NumberStyles.Float, CultureInfo.InvariantCulture, out value) &&
+                            !double.IsNaN(value) && !double.IsInfinity(value))
+                        {
+                            analogValues[i] = value;
+                        }
+                        else
+                        {
+                            invalid = true;
+                        }
+                    }
+                }
+
+                if (fields.Length > 6)
+                {
+                    var digitalText = fields[6];
+                    if (digitalText.Length < 8)
+                    {
+                        invalid = true;
+                    }
+                    for (var i = 0; i < 8 && i < digitalText.Length; i++)
+                    {
+                        if (digitalText[i] == '0' || digitalText[i] == '1')
+                        {
+                            digitalValues[i] = digitalText[i] - '0';
+                        }
+                        else
+                        {
+                            invalid = true;
+                            break;
+                        }
+                    }
+                    if (digitalText.Length > 8)
+                    {
+                        comments = digitalText.Substring(8);
+                    }
+                }
+                if (fields.Length > 7)
+                {
+                    var extra = string.Join(",", fields, 7, fields.Length - 7);
+                    comments = comments.Length > 0 ? comments + "," + extra : extra;
+                }
+            }
+
+            if (metadata.Project.Length > 0)
+            {
+                result.Append("Telemetry Project: ");
+                result.AppendLine(metadata.Project);
+            }
+            result.Append("Sequence: ");
+            result.AppendLine(sequence);
+            for (var i = 0; i < analogValues.Length; i++)
+            {
+                if (!analogValues[i].HasValue && (base91 ? i < availableAnalogChannels : i + 1 < standardFieldCount))
+                {
+                    result.Append(metadata.Names[i]);
+                    result.AppendLine(": Unknown");
+                    continue;
+                }
+                if (analogValues[i].HasValue)
+                {
+                    var equation = metadata.Equations[i];
+                    var rawValue = analogValues[i].Value;
+                    var value = equation[0] * rawValue * rawValue + equation[1] * rawValue + equation[2];
+                    result.Append(metadata.Names[i]);
+                    result.Append(": ");
+                    result.Append(double.IsNaN(value) || double.IsInfinity(value) ? "Invalid calibrated value" : value.ToString("0.###", CultureInfo.InvariantCulture));
+                    if (metadata.Units[i].Length > 0)
+                    {
+                        result.Append(' ');
+                        result.Append(metadata.Units[i]);
+                    }
+                    result.AppendLine();
+                }
+            }
+
+            for (var i = 0; i < digitalValues.Length; i++)
+            {
+                if (!digitalValues[i].HasValue)
+                {
+                    continue;
+                }
+                var value = metadata.BitSense[i] ? digitalValues[i].Value : 1 - digitalValues[i].Value;
+                result.Append(metadata.Names[i + 5]);
+                result.Append(": ");
+                result.Append(value.ToString(CultureInfo.InvariantCulture));
+                if (metadata.Units[i + 5].Length > 0)
+                {
+                    result.Append(' ');
+                    result.Append(metadata.Units[i + 5]);
+                }
+                result.AppendLine();
+            }
+            if (comments.Length > 0)
+            {
+                result.Append("Telemetry Comment: ");
+                result.Append(comments);
+                result.AppendLine();
+            }
+            if (invalid)
+            {
+                result.AppendLine("Telemetry Note: Some channel values were invalid or incomplete.");
+                result.Append("Telemetry Raw Data: ");
+                result.Append(data);
+                result.AppendLine();
+            }
+        }
+
         private static void AppendMessageFields(StringBuilder result, string information)
         {
-            result.AppendLine("Packet Type: Message");
+            result.AppendLine("APRS Data Type Identifier: Message");
             if (information.Length < 11 || information[10] != ':')
             {
                 result.Append("Information: ");
@@ -697,7 +1166,7 @@ namespace SDRSharp.APRS
 
         private static void AppendObjectFields(StringBuilder result, string information)
         {
-            result.AppendLine("Packet Type: Object Report");
+            result.AppendLine("APRS Data Type Identifier: Object Report");
             if (information.Length < 18)
             {
                 result.Append("Information: ");
@@ -967,7 +1436,7 @@ namespace SDRSharp.APRS
 
         private static void AppendPositionWeatherFields(StringBuilder result, ref string comment)
         {
-            var offset = 0;
+            var offset = comment.StartsWith(".../...", StringComparison.Ordinal) ? 7 : 0;
             if (TryConsumeWeatherValue(comment, ref offset, 'g', 3, out var gustMph, out var hasGust) && hasGust)
             {
                 result.AppendLine("Wind Gust: " + FormatSpeedFromMph(gustMph));
@@ -1013,11 +1482,19 @@ namespace SDRSharp.APRS
             }
 
             comment = comment.Substring(offset).Trim();
+            if (offset > 0 && comment.StartsWith(".", StringComparison.Ordinal))
+            {
+                comment = comment.Substring(1).TrimStart();
+            }
         }
 
         private static string RemoveExtensionSeparator(string comment)
         {
             comment = comment.TrimStart();
+            if (comment.StartsWith("/A=", StringComparison.Ordinal))
+            {
+                return comment.Trim();
+            }
             if (comment.StartsWith("/", StringComparison.Ordinal))
             {
                 comment = comment.Substring(1);
@@ -1043,32 +1520,172 @@ namespace SDRSharp.APRS
 
         private static void AppendPositionFields(StringBuilder result, string information, int offset)
         {
-            if (offset < 0 || information.Length - offset < 19)
+            if (offset < 0 || offset >= information.Length)
             {
                 result.Append("Position Data: ");
-                result.Append(information.Substring(offset));
                 return;
             }
 
-            var latitude = ParseCoordinate(information, offset, true);
-            var symbolTable = information[offset + 8];
-            var longitude = ParseCoordinate(information, offset + 9, false);
-            var symbol = information[offset + 18];
-            if (latitude == null || longitude == null)
+            if (information.Length - offset >= 19)
             {
-                result.Append("Position Data: ");
-                result.Append(information.Substring(offset));
+                var latitude = ParseCoordinate(information, offset, true);
+                var symbolTable = information[offset + 8];
+                var longitude = ParseCoordinate(information, offset + 9, false);
+                if (latitude != null && longitude != null)
+                {
+                    var symbol = information[offset + 18];
+                    result.Append("Latitude: ");
+                    result.AppendLine(latitude);
+                    result.Append("Longitude: ");
+                    result.AppendLine(longitude);
+                    result.Append("Symbol: ");
+                    result.AppendLine(DescribeSymbol(symbolTable, symbol));
+                    var comment = information.Length > offset + 19 ? information.Substring(offset + 19) : "";
+                    AppendCommentFields(result, comment, symbol);
+                    return;
+                }
+            }
+
+            if (information.Length - offset >= 13 && IsCompressedSymbolTable(information[offset]) &&
+                IsBase91Sequence(information, offset + 1, 8))
+            {
+                AppendCompressedPositionFields(result, information, offset);
                 return;
             }
 
+            result.Append("Position Data: ");
+            result.Append(information.Substring(offset));
+        }
+
+        private static void AppendCompressedPositionFields(StringBuilder result, string information, int offset)
+        {
+            var latitudeCode = DecodeBase91(information, offset + 1, 4);
+            var longitudeCode = DecodeBase91(information, offset + 5, 4);
+            var latitude = 90.0 - latitudeCode / 380926.0;
+            var longitude = -180.0 + longitudeCode / 190463.0;
+            if (latitude < -90.0 || latitude > 90.0 || longitude < -180.0 || longitude > 180.0)
+            {
+                result.Append("Information: Invalid compressed position coordinates.");
+                return;
+            }
+
+            var table = information[offset];
+            if (table >= 'a' && table <= 'j')
+            {
+                table = (char)('0' + table - 'a');
+            }
+            var symbol = information[offset + 9];
+            result.AppendLine("Position Format: Compressed");
             result.Append("Latitude: ");
-            result.AppendLine(latitude);
+            result.AppendLine(FormatDecimalAprsCoordinate(latitude, true));
             result.Append("Longitude: ");
-            result.AppendLine(longitude);
+            result.AppendLine(FormatDecimalAprsCoordinate(longitude, false));
             result.Append("Symbol: ");
-            result.AppendLine(DescribeSymbol(symbolTable, symbol));
-            var comment = information.Length > offset + 19 ? information.Substring(offset + 19) : "";
+            result.AppendLine(DescribeSymbol(table, symbol));
+
+            AppendCompressedCourseSpeedAltitude(result, information[offset + 10], information[offset + 11], information[offset + 12], symbol);
+            var commentOffset = offset + 13;
+            var comment = information.Length > commentOffset ? information.Substring(commentOffset) : "";
             AppendCommentFields(result, comment, symbol);
+        }
+
+        private static void AppendCompressedCourseSpeedAltitude(StringBuilder result, char courseCode, char speedCode, char typeCode, char symbol)
+        {
+            if (courseCode == ' ')
+            {
+                return;
+            }
+            if (!IsBase91(courseCode) || !IsBase91(speedCode) || !IsBase91(typeCode))
+            {
+                result.AppendLine("Compressed Course/Speed: Invalid encoding");
+                return;
+            }
+
+            if (((typeCode - 33) & 0x18) == 0x10)
+            {
+                var altitudeFeet = (int)Math.Round(Math.Pow(1.002, (courseCode - 33) * 91 + speedCode - 33), MidpointRounding.AwayFromZero);
+                var altitudeMeters = (int)Math.Round(altitudeFeet * 0.3048, MidpointRounding.AwayFromZero);
+                result.AppendLine("Altitude: " + altitudeFeet.ToString(CultureInfo.InvariantCulture) + " ft (" + altitudeMeters.ToString(CultureInfo.InvariantCulture) + " m)");
+                return;
+            }
+
+            if (courseCode == '{')
+            {
+                var rangeMiles = 2.0 * Math.Pow(1.08, speedCode - 33);
+                result.AppendLine("Pre-calculated Radio Range: " + rangeMiles.ToString("0.0", CultureInfo.InvariantCulture) + " miles");
+                return;
+            }
+
+            if (courseCode > 'z')
+            {
+                return;
+            }
+
+            var direction = (courseCode - 33) * 4;
+            var speedKnots = Math.Pow(1.08, speedCode - 33) - 1.0;
+            var speedKmh = (int)Math.Round(speedKnots * 1.852, MidpointRounding.AwayFromZero);
+            if (symbol == '_')
+            {
+                result.AppendLine("Wind Direction: " + direction.ToString(CultureInfo.InvariantCulture) + " degrees");
+                result.AppendLine("Wind Speed: " + speedKnots.ToString("0.#", CultureInfo.InvariantCulture) + " knots (" + speedKmh.ToString(CultureInfo.InvariantCulture) + " km/h)");
+            }
+            else
+            {
+                result.AppendLine("Course: " + direction.ToString(CultureInfo.InvariantCulture) + " degrees");
+                result.AppendLine("Speed: " + speedKnots.ToString("0.#", CultureInfo.InvariantCulture) + " knots (" + speedKmh.ToString(CultureInfo.InvariantCulture) + " km/h)");
+            }
+        }
+
+        private static bool IsCompressedSymbolTable(char character)
+        {
+            return character == '/' || character == '\\' || (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'j');
+        }
+
+        private static bool IsBase91Sequence(string value, int offset, int length)
+        {
+            if (offset < 0 || value.Length - offset < length)
+            {
+                return false;
+            }
+            for (var i = offset; i < offset + length; i++)
+            {
+                if (!IsBase91(value[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static int DecodeBase91(string value, int offset, int length)
+        {
+            var decoded = 0;
+            for (var i = offset; i < offset + length; i++)
+            {
+                decoded = decoded * 91 + value[i] - 33;
+            }
+            return decoded;
+        }
+
+        private static string FormatDecimalAprsCoordinate(double coordinate, bool latitude)
+        {
+            var hemisphere = coordinate < 0 ? (latitude ? 'S' : 'W') : (latitude ? 'N' : 'E');
+            var absoluteCoordinate = Math.Abs(coordinate);
+            var degrees = (int)Math.Floor(absoluteCoordinate);
+            var minutes = (absoluteCoordinate - degrees) * 60.0;
+            return FormatAprsCoordinate(degrees, minutes, hemisphere, latitude);
+        }
+
+        private static string DescribeMicESymbol(char symbolCode, char symbolTableId)
+        {
+            var overlayCode = new string(new[] { symbolCode, symbolTableId });
+            string overlayDescription;
+            if (SymbolOverlayEntries.TryGetValue(overlayCode, out overlayDescription))
+            {
+                return overlayDescription + " (" + DescribeSymbol('\\', symbolTableId) + ")";
+            }
+
+            return DescribeSymbol(symbolTableId, symbolCode);
         }
 
         private static string DescribeSymbol(char table, char symbol)
@@ -1182,9 +1799,63 @@ namespace SDRSharp.APRS
 
             if (isOverlayTable)
             {
+                var overlayCode = new string(new[] { table, symbol });
+                string overlayDescription;
+                if (SymbolOverlayEntries.TryGetValue(overlayCode, out overlayDescription))
+                {
+                    return overlayDescription + " (" + description + ")";
+                }
                 return description + " (overlay " + table + ")";
             }
             return description;
+        }
+
+        private static Dictionary<string, string> LoadSymbolOverlayEntries()
+        {
+            var entries = new Dictionary<string, string>(StringComparer.Ordinal);
+            using (var stream = typeof(AprsInterpreter).Assembly.GetManifestResourceStream("SDRSharp.APRS.symbols-new.txt"))
+            {
+                if (stream == null)
+                {
+                    throw new InvalidOperationException("The embedded APRS symbol overlay catalog is missing.");
+                }
+
+                using (var reader = new StreamReader(stream))
+                {
+                    string line;
+                    while ((line = reader.ReadLine()) != null)
+                    {
+                        var trimmed = line.Trim();
+                        var equals = trimmed.IndexOf('=');
+                        if (equals < 3 || !char.IsWhiteSpace(trimmed[2]))
+                        {
+                            continue;
+                        }
+
+                        var code = trimmed.Substring(0, 2);
+                        if (code[0] == '/' || code[0] == '\\')
+                        {
+                            continue;
+                        }
+
+                        var description = trimmed.Substring(equals + 1).Trim();
+                        var footnote = description.IndexOf(" <=", StringComparison.Ordinal);
+                        if (footnote >= 0)
+                        {
+                            description = description.Substring(0, footnote).TrimEnd();
+                        }
+                        if (description.EndsWith("*", StringComparison.Ordinal))
+                        {
+                            description = description.Substring(0, description.Length - 1).TrimEnd();
+                        }
+                        if (description.Length > 0)
+                        {
+                            entries[code] = description;
+                        }
+                    }
+                }
+            }
+            return entries;
         }
 
         private static string ParseCoordinate(string information, int offset, bool latitude)

@@ -37,6 +37,7 @@
 	  <SubType>UserControl</SubType>
 	</Compile>
 	<EmbeddedResource Include="tocalls.yaml" />
+	<EmbeddedResource Include="symbols-new.txt" />
   </ItemGroup>
 
   <Target Name="DeployToSDRSharp" AfterTargets="Build">
